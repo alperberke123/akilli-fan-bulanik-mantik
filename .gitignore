@@ -1,0 +1,17 @@
+# Sanal ortam
+.venv/
+venv/
+ENV/
+
+# Python önbellek dosyaları
+__pycache__/
+*.py[cod]
+*.pyc
+*$py.class
+
+# İşletim sistemi ve editör dosyaları
+.DS_Store
+Thumbs.db
+
+# Geçici arşiv dosyaları
+*.zip

@@ -1,0 +1,88 @@
+# 🌀 Bulanık Mantık ile Sıcaklık ve Neme Dayalı Akıllı Fan Hızı Kontrolü
+
+Bu proje, ortam **sıcaklığı (°C)** ve **bağıl nem (%)** değerlerine göre fan hızını (**%0–100**) **Mamdani Bulanık Çıkarım Yöntemi** (`scikit-fuzzy`, üçgen üyelik fonksiyonları `trimf` ve `centroid` durulaştırma) ile belirleyen ve klasik **Sabit Eşikli (Crisp)** kontrol yaklaşımıyla gerçek sensör verileri üzerinde karşılaştıran etkileşimli bir **Streamlit** uygulamasıdır.
+
+## 👥 Proje Ekibi
+- **Hüseyin Fidan** — `22118080002`
+- **Alper Berke Özcan** — `22118080031`
+
+---
+
+## 🚀 Özellikler ve Mimari
+
+### 1. İki Farklı Çalışma Modu (`trimf` Üyelik Fonksiyonları)
+- **Mod 1 — Geniş Ortam Simülasyonu (`10–40 °C`, `%0–100` Nem):**
+  - **Sıcaklık:** Soğuk `[10, 10, 22]`, Normal `[18, 24, 30]`, Sıcak `[26, 40, 40]`
+  - **Nem:** Düşük `[0, 0, 45]`, Orta `[30, 50, 70]`, Yüksek `[55, 100, 100]`
+  - **Sabit Eşikler:** Sıcaklık `(20.0, 28.0) °C`, Nem `(%38.0, %62.0)`
+- **Mod 2 — UCI Ofis Veri Seti Modu (`18–26 °C`, `%15–45` Nem):**
+  - **Sıcaklık:** Soğuk `[18, 18, 21]`, Normal `[19.5, 21.5, 23.5]`, Sıcak `[22, 26, 26]`
+  - **Nem:** Düşük `[15, 15, 25]`, Orta `[20, 27, 34]`, Yüksek `[30, 45, 45]`
+  - **Sabit Eşikler:** Sıcaklık `(20.2, 22.8) °C`, Nem `(%22.5, %32.0)`
+- **Ortak Çıktı — Fan Hızı (`%0–100`):**
+  - **Üyelik Fonksiyonları:** Yavaş `[0, 0, 45]`, Orta `[25, 50, 75]`, Hızlı `[55, 100, 100]`
+  - **Durulaştırma Yöntemi:** `centroid` (ağırlık merkezi)
+  - **Sabit Eşikli Kademeler:** Yavaş `%20`, Orta `%50`, Hızlı `%85`
+
+### 2. 9 Kural Tabanı (Mamdani — `VE / min` Operatörü)
+
+| Sıcaklık \ Nem | Düşük | Orta | Yüksek |
+| :--- | :---: | :---: | :---: |
+| **Soğuk** | Yavaş | Yavaş | Orta |
+| **Normal** | Yavaş | Orta | Hızlı |
+| **Sıcak** | Orta | Hızlı | Hızlı |
+
+### 3. Üç Sekmeli Etkileşimli Streamlit Arayüzü (`app.py`)
+1. **Canlı Simülasyon:** Moda özel 4 hazır senaryo butonu, sıcaklık/nem kaydırıcıları, Bulanık vs. Sabit Eşik metrikleri, Plotly Gauge göstergesi, girdi üyelik kesim grafikleri, Mamdani birleşik taralı çıktı alanı + Centroid çizgisi ve 9 kuralın anlık ateşlenme tablosu / yatay çubuk grafiği.
+2. **Veri Seti ve Sabit Eşik Karşılaştırması:** `data/` klasöründen otomatik okunan veya kullanıcı tarafından yüklenen **UCI Occupancy Detection** zaman serisi üzerinde zaman penceresi seçimi, Bulanık vs. Sabit Eşik fan hızı grafiği, çift eksenli Sıcaklık/Nem grafiği ve **geçiş kararlılığı karşılaştırma tablosu** (ortalama adım değişimi, maks. ani sıçrama, `>=15` puan sıçrama sayısı, toplam dalgalanma).
+3. **Kural Tablosu ve 3B Kontrol Yüzeyi:** 3×3 kural matrisi, sabit eşik modeli açıklaması, etkileşimli 3B kontrol yüzeyi (`Plotly Surface`) ve 2B ısı haritası (`Plotly Heatmap`).
+
+---
+
+## 📁 Dosya Yapısı
+
+```text
+akilli-fan-bulanik-mantik/
+├── app.py              # 3 sekmeli Türkçe Streamlit web arayüzü
+├── fuzzy_engine.py     # Mamdani bulanık çıkarım motoru, vektörlü hesaplayıcı ve sabit eşik modeli
+├── data_loader.py      # UCI Occupancy Detection (.txt/.csv) okuyucu, temizleyici ve yedek veri üretici
+├── data/               # UCI Occupancy Detection veri dosyaları (datatraining.txt, datatest.txt, datatest2.txt)
+├── requirements.txt    # Python paket bağımlılıkları (NumPy 1.x ve 2.x uyumlu)
+├── README.md           # Proje dokümantasyonu
+└── .gitignore          # Git hariç tutma kuralları
+```
+
+---
+
+## 🛠️ Kurulum ve Çalıştırma
+
+### 1. Sanal Ortam Oluşturma ve Bağımlılıkların Kurulumu
+
+**Windows (PowerShell):**
+```powershell
+python -m venv .venv
+.\.venv\Scripts\Activate.ps1
+pip install -r requirements.txt
+```
+
+**macOS / Linux:**
+```bash
+python3 -m venv .venv
+source .venv/bin/activate
+pip install -r requirements.txt
+```
+
+### 2. Uygulamayı Başlatma
+
+```bash
+streamlit run app.py
+```
+
+Tarayıcınızda varsayılan olarak `http://localhost:8501` adresinde açılacaktır.
+
+---
+
+## 📚 Veri Seti Kaynağı
+- **UCI Machine Learning Repository — Occupancy Detection Data Set:**  
+  Candanedo, L. M., & Feldheim, V. (2016). *Accurate occupancy detection of an office room from light, temperature, humidity and CO2 measurements using statistical learning models.* Energy and Buildings, 112, 28–39.  
+  URL: https://archive.ics.uci.edu/dataset/357/occupancy+detection
