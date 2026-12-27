@@ -74,6 +74,10 @@ pip install -r requirements.txt
 
 ### 2. Uygulamayı Başlatma
 
+**Windows'ta Tek Tıkla Başlatma:**
+Klasör içerisindeki `baslat.bat` dosyasına çift tıklamanız yeterlidir (gerekirse `.venv` kurulumunu da otomatik tamamlar ve tarayıcıyı açar).
+
+**Terminal Üzerinden Başlatma:**
 ```bash
 streamlit run app.py
 ```
