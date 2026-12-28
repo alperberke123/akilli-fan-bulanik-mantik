@@ -1,17 +1,13 @@
 """
-Bulanık Mantık ile Sıcaklık ve Neme Dayalı Akıllı Fan Hızı Kontrolü
-3 Sekmeli Türkçe Streamlit Arayüzü.
-
-Öğrenciler:
-- Hüseyin Fidan (22118080002)
-- Alper Berke Özcan (22118080031)
+Akıllı Fan • Yerel Streamlit arayüzü
+Hüseyin Fidan (22118080002) ve Alper Berke Özcan (22118080031)
+Hesaplar fuzzy_engine.py, sensör verileri data_loader.py üzerinden gelir.
 """
-
 from __future__ import annotations
 
-import inspect
+import csv
+from base64 import b64encode
 from pathlib import Path
-from typing import Any
 
 import numpy as np
 import pandas as pd
@@ -19,823 +15,469 @@ import plotly.graph_objects as go
 from plotly.subplots import make_subplots
 import streamlit as st
 
-from data_loader import (
-    DEFAULT_DATA_DIR,
-    DatasetBundle,
-    generate_fallback_dataset,
-    list_local_data_files,
-    load_dataset,
-    summarize_dataset,
-)
+from data_loader import generate_fallback_dataset, list_local_data_files, load_dataset
 from fuzzy_engine import (
-    CRISP_FAN_LEVELS,
-    FAN_MFS,
-    FAN_TERMS,
-    HUM_TERMS,
-    MODES,
-    TEMP_TERMS,
-    ModeConfig,
-    build_rule_matrix_df,
-    build_stability_comparison_df,
-    compute_control_surface,
-    evaluate_crisp_series,
-    evaluate_fuzzy_series,
-    evaluate_single,
-    get_mode_config,
+    FAN_MFS, HUM_TERMS, MODES, RULES, TEMP_TERMS,
+    compute_control_surface, compute_stability_metrics, evaluate_crisp_series,
+    evaluate_fuzzy_series, evaluate_single,
 )
 
-# Streamlit sürüm uyumluluğu (width="stretch" vs use_container_width=True)
-_PLOTLY_HAS_WIDTH = "width" in inspect.signature(st.plotly_chart).parameters
-_DF_HAS_WIDTH = "width" in inspect.signature(st.dataframe).parameters
-_BTN_HAS_WIDTH = "width" in inspect.signature(st.button).parameters
-
-TERM_COLORS: dict[str, str] = {
-    "Soğuk": "#3b82f6",
-    "Normal": "#10b981",
-    "Sıcak": "#ef4444",
-    "Düşük": "#06b6d4",
-    "Orta": "#f59e0b",
-    "Yüksek": "#8b5cf6",
-    "Yavaş": "#22c55e",
-    "Hızlı": "#ef4444",
-}
+ROOT = Path(__file__).resolve().parent
+TEAL, INK, ORANGE = "#007D73", "#17354B", "#D95A35"
+COLORS = ("#4175CA", TEAL, ORANGE)
+SURFACE_COLORS = [(0, "#244484"), (.22, "#3C80CC"), (.43, "#19A395"),
+                  (.57, "#7ECBB1"), (.70, "#F7CA64"), (.84, "#E8683C"), (1, "#A32A39")]
+PAGES = ("Simülasyon", "Veri analizi", "Kontrol yüzeyi")
+PROFILES = {"wide": "Geniş ortam", "uci": "UCI ofis"}
 
 
-def render_plotly(fig: go.Figure, key: str | None = None) -> None:
-    """Sürüm bağımsız tam genişlikli Plotly grafik çizici."""
-    kwargs: dict[str, Any] = {}
-    if key is not None:
-        kwargs["key"] = key
-    if _PLOTLY_HAS_WIDTH:
-        st.plotly_chart(fig, width="stretch", **kwargs)
-    else:
-        st.plotly_chart(fig, use_container_width=True, **kwargs)
+def fmt(n, digits=2):
+    """Türkçe sayı gösterimi. Hesaplar yuvarlanmamış değerlerle devam eder."""
+    return f"{n:,.{digits}f}".translate(str.maketrans(",.", ".,"))
 
 
-def render_df(df: pd.DataFrame, hide_index: bool = True) -> None:
-    """Sürüm bağımsız tam genişlikli DataFrame gösterici."""
-    if _DF_HAS_WIDTH:
-        st.dataframe(df, width="stretch", hide_index=hide_index)
-    else:
-        st.dataframe(df, use_container_width=True, hide_index=hide_index)
+def signed(n):
+    return ("−" if n < -0.005 else "+" if n > 0.005 else "") + fmt(abs(n))
 
 
-def full_width_button(label: str, key: str, help_text: str | None = None) -> bool:
-    """Sürüm bağımsız tam genişlikli buton."""
-    if _BTN_HAS_WIDTH:
-        return st.button(label, key=key, help=help_text, width="stretch")
-    return st.button(label, key=key, help=help_text, use_container_width=True)
+def svg_icon(body, viewbox, style_class, color):
+    """Streamlit içinde ağ gerektirmeyen yerel vektör görseli."""
+    svg = (f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="{viewbox}" fill="{color}">'
+           f'{body}</svg>')
+    return f'<img alt="" class="{style_class}" src="data:image/svg+xml;base64,{b64encode(svg.encode()).decode()}">'
 
 
-@st.cache_data(show_spinner=False)
-def cached_load_local_file(file_path_str: str) -> DatasetBundle:
-    """Yerel UCI veri dosyasını önbellekli okur."""
-    path = Path(file_path_str)
-    return load_dataset(source=path, source_name=f"data/{path.name}")
-
-
-@st.cache_data(show_spinner=False)
-def cached_load_uploaded_bytes(raw_bytes: bytes, filename: str) -> DatasetBundle:
-    """Kullanıcının yüklediği dosyayı önbellekli okur."""
-    return load_dataset(source=raw_bytes, source_name=f"Yüklenen: {filename}")
-
-
-@st.cache_data(show_spinner=False)
-def cached_fallback_bundle(mode_key: str) -> DatasetBundle:
-    """Yedek örnek veri setini önbellekli üretir."""
-    df = generate_fallback_dataset(n_points=960, mode_key=mode_key)
-    return DatasetBundle(
-        df=df,
-        source_name=f"Yedek Sentetik Örnek Veri ({mode_key.upper()})",
-        is_fallback=True,
-        raw_rows=len(df),
-        clean_rows=len(df),
+def fan_icon(*, logo=False):
+    """Halka komutu yüzde olarak gösterir. Pervanenin dönüşü temsilidir."""
+    blades = "".join(
+        f'<path transform="rotate({a})" d="M-4-7 C-20-23 -14-39 3-39 '
+        'C18-39 23-29 14-21 Q5-15 6-5 Z"/>'
+        for a in range(0, 360, 72)
     )
+    center = "#007A6F" if logo else "#16444A"
+    rotor = blades + f'<circle r="9" fill="{center}"/><circle r="5"/>'
+    return svg_icon(rotor, "-62 -62 124 124", "fan", "#FFFFFF" if logo else "#B1F6E4")
 
 
-@st.cache_data(show_spinner=False)
-def cached_evaluate_dataset(
-    temps: np.ndarray,
-    hums: np.ndarray,
-    mode_key: str,
-) -> tuple[np.ndarray, np.ndarray]:
-    """Veri seti üzerinde Bulanık ve Sabit Eşik fan hızı serilerini önbellekli hesaplar."""
-    fuzzy_s = evaluate_fuzzy_series(temps, hums, mode_key=mode_key)
-    crisp_s = evaluate_crisp_series(temps, hums, mode_key=mode_key)
-    return fuzzy_s, crisp_s
+def header():
+    # Veri analizinin ve simülasyonun modlarını ayrı tut.
+    with st.container(key="mast"):
+        brand, nav, profile = st.columns([1, 2.1, 1], vertical_alignment="center")
+        with brand:
+            st.html(f'<div class="brand"><span>{fan_icon(logo=True)}</span><h1>Akıllı Fan</h1></div>')
+        with nav:
+            page = st.segmented_control("Ekran", PAGES, default=PAGES[0], required=True,
+                                        label_visibility="collapsed", key="navigation", width="stretch")
+        with profile:
+            group = "analysis" if page == PAGES[1] else "simulation"
+            stored = f"profile_{group}"
+            default = st.session_state.get(stored, "uci" if group == "analysis" else "wide")
+            mode = st.selectbox("Çalışma modu", list(MODES), index=list(MODES).index(default),
+                                format_func=lambda k: f"Mod {list(MODES).index(k)+1} · {PROFILES[k]}",
+                                label_visibility="collapsed", key="select_" + group)
+            st.session_state[stored] = mode
+    return page, MODES[mode]
 
 
-@st.cache_data(show_spinner=False)
-def cached_surface(mode_key: str, resolution: int) -> dict[str, np.ndarray]:
-    """3B kontrol yüzeyi ve 2B ısı haritası matrislerini önbellekli hesaplar."""
-    return compute_control_surface(mode_key=mode_key, resolution=resolution)
-
-
-def make_gauge_figure(fuzzy_speed: float, crisp_speed: float) -> go.Figure:
-    """Bulanık fan hızı için sabit eşik referanslı Plotly Gauge göstergesi oluşturur."""
-    fig = go.Figure(
-        go.Indicator(
-            mode="gauge+number+delta",
-            value=fuzzy_speed,
-            number={"suffix": " %", "valueformat": ".2f"},
-            delta={
-                "reference": crisp_speed,
-                "increasing": {"color": "#ef4444"},
-                "decreasing": {"color": "#10b981"},
-                "valueformat": ".2f",
-                "suffix": " % (Sabit Eşik Farkı)",
-            },
-            title={"text": "Bulanık Fan Hızı (Centroid) vs. Sabit Eşik"},
-            gauge={
-                "axis": {"range": [0, 100], "tickwidth": 1},
-                "bar": {"color": "#2563eb", "thickness": 0.32},
-                "steps": [
-                    {"range": [0, 35], "color": "rgba(34, 197, 94, 0.22)"},
-                    {"range": [35, 65], "color": "rgba(245, 158, 11, 0.22)"},
-                    {"range": [65, 100], "color": "rgba(239, 68, 68, 0.22)"},
-                ],
-                "threshold": {
-                    "line": {"color": "#111827", "width": 4},
-                    "thickness": 0.8,
-                    "value": crisp_speed,
-                },
-            },
-        )
-    )
-    fig.update_layout(height=290, margin=dict(l=24, r=24, t=55, b=20))
-    return fig
-
-
-def make_input_membership_figure(
-    universe: np.ndarray,
-    curves: dict[str, np.ndarray],
-    memberships: dict[str, float],
-    current_val: float,
-    title: str,
-    x_label: str,
-    crisp_thresholds: tuple[float, float],
-) -> go.Figure:
-    """Sıcaklık veya Nem üçgen üyelik fonksiyonlarını ve anlık girdi kesimini çizer."""
-    fig = go.Figure()
-    for term, curve in curves.items():
-        color = TERM_COLORS.get(term, "#3b82f6")
-        deg = memberships[term]
-        fig.add_trace(
-            go.Scatter(
-                x=universe,
-                y=curve,
-                mode="lines",
-                name=f"{term} (μ={deg:.2f})",
-                line=dict(color=color, width=2.5),
-            )
-        )
-        if deg > 0:
-            fig.add_trace(
-                go.Scatter(
-                    x=[current_val],
-                    y=[deg],
-                    mode="markers",
-                    name=f"{term} Kesim",
-                    marker=dict(color=color, size=10, line=dict(color="white", width=1.5)),
-                    showlegend=False,
-                )
-            )
-
-    fig.add_vline(
-        x=current_val,
-        line_width=2.2,
-        line_dash="dash",
-        line_color="#111827",
-        annotation_text=f"Girdi: {current_val:.1f}",
-        annotation_position="top",
-    )
-    for thr in crisp_thresholds:
-        fig.add_vline(
-            x=thr,
-            line_width=1.2,
-            line_dash="dot",
-            line_color="#6b7280",
-        )
-
+def plot(fig, key, description, *, mini=False):
+    config = {"displaylogo": False, "scrollZoom": False, "displayModeBar": False if mini else "hover",
+              "modeBarButtonsToRemove": ["lasso2d", "select2d", "autoScale2d"]}
     fig.update_layout(
-        title=title,
-        xaxis_title=x_label,
-        yaxis_title="Üyelik Derecesi (μ)",
-        yaxis=dict(range=[-0.04, 1.08]),
-        height=320,
-        margin=dict(l=20, r=20, t=48, b=20),
-        legend=dict(orientation="h", yanchor="bottom", y=1.01, xanchor="left", x=0),
+        template="plotly_white", paper_bgcolor="rgba(0,0,0,0)", plot_bgcolor="rgba(0,0,0,0)",
+        font=dict(family="Segoe UI, Arial, sans-serif", size=13, color="#455F73"),
+        separators=",.", hoverlabel=dict(bgcolor="white", font_size=14),
     )
-    return fig
+    st.plotly_chart(fig, theme=None, key=key, width="stretch", config=config, alt=description)
 
 
-def make_output_mamdani_figure(res: dict[str, Any]) -> go.Figure:
-    """Mamdani birleşik taralı çıktı alanı ve Centroid durulaştırma çizgisini çizer."""
-    fan_u = res["fan_universe"]
-    fan_curves = res["fan_mf_curves"]
-    agg = res["aggregated_mf"]
-    fuzzy_speed = res["fuzzy_speed"]
-    crisp_speed = res["crisp_speed"]
-
-    fig = go.Figure()
-    output_colors = {"Yavaş": "#22c55e", "Orta": "#f59e0b", "Hızlı": "#ef4444"}
-
-    for term in FAN_TERMS:
-        fig.add_trace(
-            go.Scatter(
-                x=fan_u,
-                y=fan_curves[term],
-                mode="lines",
-                name=f"{term} Üyelik",
-                line=dict(color=output_colors[term], width=1.8, dash="dot"),
-            )
-        )
-
-    fig.add_trace(
-        go.Scatter(
-            x=fan_u,
-            y=agg,
-            mode="lines",
-            name="Mamdani Birleşik Alan",
-            fill="tozeroy",
-            fillcolor="rgba(37, 99, 235, 0.28)",
-            line=dict(color="#1d4ed8", width=3),
-        )
-    )
-
-    fig.add_vline(
-        x=fuzzy_speed,
-        line_width=3,
-        line_color="#1d4ed8",
-        annotation_text=f"Centroid: %{fuzzy_speed:.2f}",
-        annotation_position="top left",
-    )
-    fig.add_vline(
-        x=crisp_speed,
-        line_width=2,
-        line_dash="dash",
-        line_color="#111827",
-        annotation_text=f"Sabit Eşik: %{crisp_speed:.0f}",
-        annotation_position="bottom right",
-    )
-
-    fig.update_layout(
-        title="Çıktı Üyelik Fonksiyonları, Mamdani Birleşik Taralı Alan ve Centroid Durulaştırma",
-        xaxis_title="Fan Hızı (%)",
-        yaxis_title="Üyelik Derecesi (μ)",
-        yaxis=dict(range=[-0.04, 1.08]),
-        height=360,
-        margin=dict(l=20, r=20, t=48, b=20),
-        legend=dict(orientation="h", yanchor="bottom", y=1.01, xanchor="left", x=0),
-    )
-    return fig
+def heading(title, secondary=""):
+    st.html(f'<div class="heading"><h2>{title}</h2><span>{secondary}</span></div>')
 
 
-def make_rule_bar_figure(rule_firings: list[dict[str, Any]]) -> go.Figure:
-    """9 kuralın anlık ateşlenme derecelerini yatay çubuk grafik olarak çizer."""
-    output_colors = {"Yavaş": "#22c55e", "Orta": "#f59e0b", "Hızlı": "#ef4444"}
-    labels = [
-        f"{r['rule_id']}: {r['temp_term']} & {r['hum_term']} → {r['fan_term']}"
-        for r in reversed(rule_firings)
+def table(headers, rows):
+    heads = "".join(f"<th>{t}</th>" for t in headers)
+    cells = "".join("<tr>" + "".join(f"<td>{v}</td>" for v in row) + "</tr>" for row in rows)
+    st.html(f'<div class="grid-wrap"><table class="readings"><thead><tr>{heads}</tr></thead>'
+            f'<tbody>{cells}</tbody></table></div>')
+
+
+def change_pair(mode, temperature, humidity):
+    """Sayı girişlerini ve kaydırıcıları aynı ölçümde tut."""
+    st.session_state["pair_" + mode] = (temperature, humidity)
+    for i, number in enumerate((temperature, humidity)):
+        for widget in ("slider", "number"):
+            st.session_state[f"{widget}_{mode}_{i}"] = float(number)
+
+
+def change_input(mode, index, source):
+    values = list(st.session_state["pair_" + mode])
+    values[index] = round(st.session_state[f"{source}_{mode}_{index}"], 1)
+    change_pair(mode, *values)
+
+
+def presets(cfg):
+    wide = cfg.key == "wide"
+    names = (["Serin ve kuru", "Eşik bölgesi", "Ilık ve nemli", "Sıcak yaz"]
+             if wide else ["Boş ofis", "Eşik bölgesi", "Mesai", "Toplantı"])
+    choices = [(name, p.temp, p.hum) for name, p in zip(names, cfg.presets)]
+    if wide:
+        choices.insert(2, ("Dört kural", 28.0, 60.0))
+    else:
+        choices.insert(2, ("Dört kural", 22.5, 32.0))
+    default = (cfg.default_temp, cfg.default_hum)
+    pair = st.session_state.setdefault("pair_" + cfg.key, default)
+    with st.container(key="presets", horizontal=True, vertical_alignment="center", gap="xsmall"):
+        st.html('<div class="eyelabel">Senaryolar</div>', width="content")
+        for i, (name, t, h) in enumerate(choices):
+            active = (t, h) == pair
+            st.button(name, type="primary" if active else "secondary", key=f"p_{cfg.key}_{i}",
+                      on_click=change_pair, args=(cfg.key, t, h),
+                      help=f"{fmt(t, 1)} °C, %{fmt(h, 1)} nem")
+        st.button("Sıfırla", key="reset", type="tertiary", on_click=change_pair,
+                  args=(cfg.key, *default), help="Başlangıç değerlerine dön")
+
+
+def controls(cfg):
+    icons = [
+        '<path d="M9 13.1V5a3 3 0 0 1 6 0v8.1a5 5 0 1 1-6 0Z"/><path d="M12 9v8"/><circle cx="12" cy="17" r="1"/>',
+        '<path d="M12 2C9 7 5 11 5 15a7 7 0 0 0 14 0c0-4-4-8-7-13Z"/><path d="M9 15q0 3 3 3"/>'
     ]
-    values = [r["firing_strength"] for r in reversed(rule_firings)]
-    colors = [output_colors[r["fan_term"]] for r in reversed(rule_firings)]
+    mode = cfg.key
+    pair = st.session_state["pair_" + mode]
+    sliders = [("Sıcaklık", cfg.temp_range, "°C", 0.1),
+               ("Bağıl nem", cfg.hum_range, "%", 0.1)]
+    with st.container(key="controls"):
+        for i, (name, bounds, unit, step) in enumerate(sliders):
+            for kind in ("number", "slider"):
+                st.session_state.setdefault(f"{kind}_{mode}_{i}", float(pair[i]))
+            left, right = st.columns([2.5, 1.2], vertical_alignment="center", wrap=False)
+            with left:
+                color = "#D05E3B" if i == 0 else "#296EC0"
+                art = svg_icon(f'<g stroke="{color}" stroke-width="2" stroke-linecap="round" '
+                               f'stroke-linejoin="round">{icons[i]}</g>', "0 0 24 24", "sensor", "none")
+                st.html(f'<div class="input-name">{art}{name} <small>({unit})</small></div>')
+            with right:
+                st.number_input(f"{name} ({unit})", *bounds, step=step, format="%.1f",
+                                key=f"number_{mode}_{i}", label_visibility="collapsed",
+                                on_change=change_input, args=(mode, i, "number"))
+            st.slider(name, *bounds, step=step, format="%.1f", key=f"slider_{mode}_{i}",
+                      label_visibility="collapsed", on_change=change_input, args=(mode, i, "slider"))
+    return pair
 
-    fig = go.Figure(
-        go.Bar(
-            x=values,
-            y=labels,
-            orientation="h",
-            marker_color=colors,
-            text=[f"{v:.3f}" for v in values],
-            textposition="outside",
+
+def result_panel(res):
+    speed, crisp = res["fuzzy_speed"], res["crisp_speed"]
+    # Süre sadece animasyona aittir. Devir/dakika veya motor gücü ölçülmez.
+    period = 42 / max(speed, 1)
+    st.html(f"""
+        <div class="output" style="--period:{period:.3f}s">
+          <div class="rotor" style="--progress:{speed}%">{fan_icon()}</div>
+          <div class="readout" aria-live="polite">
+            <div class="speed-label">Bulanık fan hızı</div>
+            <div class="speed"><span>%</span>{fmt(speed)}</div>
+            <div class="compare"><span>Sabit eşik</span><b>%{fmt(crisp, 0)}</b></div>
+            <div class="compare"><span>Fark</span><b>{signed(speed-crisp)} puan</b></div>
+          </div>
+        </div>""")
+
+
+def membership(res, kind, title):
+    """İki girişin kesişimlerini ve Mamdani çıkış alanını aynı ölçekte göster."""
+    output = kind == "fan"
+    x = res[kind + "_universe"]
+    curves = res[kind + "_mf_curves"]
+    degrees = res["class_strengths"] if output else res[kind + "_memberships"]
+    current = res["fuzzy_speed"] if output else res[kind + "_clipped"]
+    value = fmt(current, 1) + " °C" if kind == "temp" else "%" + fmt(current, 2 if output else 1)
+    ticks = [10, 15, 20, 25, 30, 35, 40] if kind == "temp" else [0, 20, 40, 60, 80, 100]
+    if res["mode_key"] == "uci" and not output:
+        ticks = [18, 20, 22, 24, 26] if kind == "temp" else [15, 20, 25, 30, 35, 40, 45]
+    with st.container(key="graph_" + kind):
+        st.html(f'<div class="graph-head"><b>{title}</b><span>{value}</span></div>')
+        fig = go.Figure()
+        if output:
+            fig.add_trace(go.Scatter(x=x, y=res["aggregated_mf"], mode="lines", name="Birleşik alan",
+                fill="tozeroy", fillcolor="rgba(0,151,135,0.21)", line=dict(width=2, color=TEAL),
+                hovertemplate="Birleşik alan %{y:.3f}<extra></extra>"))
+        legend = ""
+        for (term, curve), color in zip(curves.items(), COLORS):
+            val = degrees[term]
+            legend += (f'<div class="legend-entry"><span><i style="background:{color}"></i>{term}</span>'
+                       f'<strong>{fmt(val, 4)}</strong></div>')
+            fig.add_trace(go.Scatter(x=x, y=curve, mode="lines", name=term,
+                line=dict(color=color, width=2 if output else 2.7, dash="dot" if output else "solid"),
+                hovertemplate=term + " %{y:.3f}<extra></extra>"))
+            if not output and val > 0:
+                fig.add_trace(go.Scatter(x=[current], y=[val], mode="markers", hoverinfo="skip",
+                    marker=dict(size=10, color=color, line=dict(color="white", width=1.6))))
+        fig.add_vline(x=current, line_width=2.2 if output else 1.5,
+                      line_color=INK, line_dash="solid" if output else "dash", layer="below")
+        fig.update_layout(
+            showlegend=False, height=145, margin=dict(l=31, r=15, t=6, b=25),
+            hovermode="x unified", dragmode=False,
+            xaxis=dict(tickvals=ticks, showgrid=False, fixedrange=True, zeroline=False,
+                       range=[x[0]-.017*np.ptp(x), x[-1]+.017*np.ptp(x)]),
+            yaxis=dict(range=[-0.04, 1.06], tickvals=[0, .5, 1], fixedrange=True,
+                       gridcolor="#DFE8EC", zerolinecolor="#B9C9D2"),
         )
-    )
-    fig.update_layout(
-        title="9 Kuralın Anlık Ateşlenme Dereceleri — min(μ_Sıcaklık, μ_Nem)",
-        xaxis=dict(title="Ateşlenme Derecesi", range=[0, 1.14]),
-        yaxis=dict(title=""),
-        height=360,
-        margin=dict(l=20, r=30, t=48, b=20),
-    )
-    return fig
+        plot(fig, "plot_" + kind, title + " üyelik fonksiyonları", mini=True)
+        st.html('<div class="legend">' + legend + '</div>')
 
 
-def render_sidebar() -> tuple[ModeConfig, DatasetBundle]:
-    """Yan menüyü oluşturur; seçili çalışma modunu ve aktif veri setini döndürür."""
-    with st.sidebar:
-        st.header("⚙️ Kontrol ve Veri Ayarları")
-
-        mode_key = st.radio(
-            "Çalışma Modu Seçin",
-            options=list(MODES.keys()),
-            format_func=lambda k: MODES[k].short_title,
-            index=0,
-        )
-        cfg = get_mode_config(mode_key)
-        st.caption(cfg.description)
-
-        with st.expander("📐 Aktif Mod Parametreleri", expanded=False):
-            st.markdown(
-                f"- **Sıcaklık Aralığı:** `{cfg.temp_range[0]:.1f} – {cfg.temp_range[1]:.1f} °C`\n"
-                f"- **Nem Aralığı:** `%{cfg.hum_range[0]:.1f} – %{cfg.hum_range[1]:.1f}`\n"
-                f"- **Sabit Sıcaklık Eşikleri:** `{cfg.crisp_temp_thresholds[0]} / {cfg.crisp_temp_thresholds[1]} °C`\n"
-                f"- **Sabit Nem Eşikleri:** `%{cfg.crisp_hum_thresholds[0]} / %{cfg.crisp_hum_thresholds[1]}`\n"
-                f"- **Durulaştırma:** `Centroid (Ağırlık Merkezi)`"
-            )
-
-        st.divider()
-        st.subheader("📂 Veri Seti Kaynağı")
-
-        uploaded_file = st.file_uploader(
-            "UCI (.txt / .csv) Dosyası Yükle",
-            type=["txt", "csv"],
-            help="Yüklenmezse data/ klasöründeki UCI Occupancy Detection dosyaları otomatik kullanılır.",
-        )
-
-        local_files = list_local_data_files(DEFAULT_DATA_DIR)
-        selected_local: Path | None = None
-        use_synthetic = False
-
-        if uploaded_file is None:
-            if local_files:
-                options = [f.name for f in local_files] + ["Yedek Sentetik Örnek Veri"]
-                choice = st.selectbox("Yerel Veri Dosyası (`data/`)", options=options, index=0)
-                if choice == "Yedek Sentetik Örnek Veri":
-                    use_synthetic = True
-                else:
-                    selected_local = next(f for f in local_files if f.name == choice)
-            else:
-                st.info("`data/` klasöründe dosya bulunamadı; yedek sentetik veri aktif.")
-                use_synthetic = True
-
-        if uploaded_file is not None:
-            try:
-                bundle = cached_load_uploaded_bytes(uploaded_file.getvalue(), uploaded_file.name)
-            except Exception as exc:
-                st.error(f"Dosya okunamadı: {exc}")
-                bundle = cached_fallback_bundle(mode_key)
-        elif selected_local is not None and not use_synthetic:
-            try:
-                bundle = cached_load_local_file(str(selected_local))
-            except Exception as exc:
-                st.error(f"Yerel dosya okunamadı: {exc}")
-                bundle = cached_fallback_bundle(mode_key)
+def live_rules(res):
+    active = [r for r in res["rule_firings"] if r["firing_strength"] > 0]
+    names = " · ".join(f'{r["rule_id"]}  {fmt(r["firing_strength"], 4)}' for r in active)
+    with st.expander(f'{len(active)} etkin kural     /     {names}', key="active_rules"):
+        all_rules = st.toggle("Sıfır değerli kuralları da göster", key="show_all")
+        rows = []
+        for r in res["rule_firings"] if all_rules else active:
+            power = r["firing_strength"]
+            rows.append([r["rule_id"], r["temp_term"] + " · " + fmt(r["temp_degree"], 4),
+                         r["hum_term"] + " · " + fmt(r["hum_degree"], 4), r["fan_term"],
+                         f'<div class="power"><meter min="0" max="1" value="{power}"></meter>'
+                         f'<b>{fmt(power, 4)}</b></div>'])
+        table(["Kural", "Sıcaklık", "Bağıl nem", "Sonuç", "Güç (min)"], rows)
+        # Örnek hesapları sabit sayılar yerine güncel kural tablosundan al.
+        r = max(active, key=lambda row: row["firing_strength"])
+        groups = {term: [item for item in active if item["fan_term"] == term]
+                  for term in res["class_strengths"]}
+        term = max(groups, key=lambda name: len(groups[name]))
+        group = groups[term]
+        winner = max(group, key=lambda row: row["firing_strength"])
+        if len(group) > 1:
+            merge = (f'{term} sonucunu veren {", ".join(item["rule_id"] for item in group)} '
+                     f'kuralları arasından en büyük değeri **{winner["rule_id"]}** verir.')
         else:
-            bundle = cached_fallback_bundle(mode_key)
-
-        st.divider()
+            merge = f'{term} sonucunu veren tek etkin kural **{winner["rule_id"]}**.'
         st.markdown(
-            "**Proje Ekibi:**\n"
-            "- Hüseyin Fidan (`22118080002`)\n"
-            "- Alper Berke Özcan (`22118080031`)"
+            f'1. **Kural gücü (min)** &ensp; {r["rule_id"]} için {fmt(r["temp_degree"],4)} ve '
+            f'{fmt(r["hum_degree"],4)} değerlerinin küçüğünü alırız → **{fmt(r["firing_strength"],4)}**.\n'
+            f'2. **Birleştirme (max)** &ensp; {merge} {term} eğrisini **{fmt(winner["firing_strength"],4)}** '
+            f'yüksekliğinde keseriz.\n'
+            f'3. **Durulaştırma** &ensp; Kesilmiş eğrilerin her noktada en üstte kalan kısımları taralı '
+            f'alanı oluşturur. Bu alanın ağırlık merkezi fan hızını verir → **%{fmt(res["fuzzy_speed"])}**.'
         )
-
-    return cfg, bundle
-
-
-def render_tab_live_simulation(cfg: ModeConfig) -> None:
-    """Sekme 1: Canlı Simülasyon arayüzünü çizer."""
-    st.subheader(f"🎛️ Canlı Bulanık Çıkarım Simülasyonu — {cfg.short_title}")
-
-    temp_state_key = f"sim_temp_{cfg.key}"
-    hum_state_key = f"sim_hum_{cfg.key}"
-    if temp_state_key not in st.session_state:
-        st.session_state[temp_state_key] = cfg.default_temp
-    if hum_state_key not in st.session_state:
-        st.session_state[hum_state_key] = cfg.default_hum
-
-    st.markdown("##### ⚡ Hazır Ortam Senaryoları")
-    preset_cols = st.columns(4)
-    for idx, preset in enumerate(cfg.presets):
-        with preset_cols[idx]:
-            btn_label = f"{preset.name} ({preset.temp:.1f}°C, %{preset.hum:.0f})"
-            if full_width_button(
-                btn_label,
-                key=f"preset_{cfg.key}_{idx}",
-                help_text=preset.description,
-            ):
-                st.session_state[temp_state_key] = float(preset.temp)
-                st.session_state[hum_state_key] = float(preset.hum)
-
-    slider_col1, slider_col2 = st.columns(2)
-    with slider_col1:
-        temp_val = st.slider(
-            "🌡️ Ortam Sıcaklığı (°C)",
-            min_value=float(cfg.temp_range[0]),
-            max_value=float(cfg.temp_range[1]),
-            step=0.1,
-            key=temp_state_key,
-        )
-    with slider_col2:
-        hum_val = st.slider(
-            "💧 Bağıl Nem (%)",
-            min_value=float(cfg.hum_range[0]),
-            max_value=float(cfg.hum_range[1]),
-            step=0.5,
-            key=hum_state_key,
-        )
-
-    res = evaluate_single(temp=temp_val, hum=hum_val, mode_key=cfg.key)
-    diff = res["fuzzy_speed"] - res["crisp_speed"]
-
-    top_left, top_right = st.columns([1.05, 1.35])
-    with top_left:
-        m1, m2 = st.columns(2)
-        m1.metric(
-            "🌀 Bulanık Fan Hızı (Mamdani)",
-            f"%{res['fuzzy_speed']:.2f}",
-            delta=f"{diff:+.2f} puan (Sabit Eşik'e göre)",
-        )
-        m2.metric(
-            "🪜 Sabit Eşikli Fan Hızı",
-            f"%{res['crisp_speed']:.0f}",
-            delta=f"Kademe: {res['crisp_fan_label']}",
-            delta_color="off",
-        )
-        st.info(
-            f"**Sabit Eşik Sınıflandırması:** Sıcaklık `{res['crisp_temp_label']}` "
-            f"ve Nem `{res['crisp_hum_label']}` bölgesinde yer aldığı için sabit kontrolör "
-            f"**{res['crisp_fan_label']} (%{res['crisp_speed']:.0f})** kademesini seçer. "
-            f"Bulanık motor ise aktif kuralları ağırlık merkezi (`centroid`) ile birleştirerek "
-            f"**%{res['fuzzy_speed']:.2f}** yumuşak çıktısını üretir."
-        )
-    with top_right:
-        render_plotly(
-            make_gauge_figure(res["fuzzy_speed"], res["crisp_speed"]),
-            key=f"gauge_{cfg.key}",
-        )
-
-    in_col1, in_col2 = st.columns(2)
-    with in_col1:
-        render_plotly(
-            make_input_membership_figure(
-                universe=res["temp_universe"],
-                curves=res["temp_mf_curves"],
-                memberships=res["temp_memberships"],
-                current_val=res["temp_clipped"],
-                title="Sıcaklık Üyelik Fonksiyonları (trimf)",
-                x_label="Sıcaklık (°C)",
-                crisp_thresholds=cfg.crisp_temp_thresholds,
-            ),
-            key=f"temp_mf_{cfg.key}",
-        )
-    with in_col2:
-        render_plotly(
-            make_input_membership_figure(
-                universe=res["hum_universe"],
-                curves=res["hum_mf_curves"],
-                memberships=res["hum_memberships"],
-                current_val=res["hum_clipped"],
-                title="Bağıl Nem Üyelik Fonksiyonları (trimf)",
-                x_label="Bağıl Nem (%)",
-                crisp_thresholds=cfg.crisp_hum_thresholds,
-            ),
-            key=f"hum_mf_{cfg.key}",
-        )
-
-    render_plotly(make_output_mamdani_figure(res), key=f"out_mf_{cfg.key}")
-
-    st.markdown("##### 📋 9 Kuralın Anlık Ateşlenme Tablosu ve Çubuk Grafiği")
-    rule_col1, rule_col2 = st.columns([1.15, 1.0])
-    with rule_col1:
-        rules_df = pd.DataFrame(
-            [
-                {
-                    "Kural": r["rule_id"],
-                    "Sıcaklık": r["temp_term"],
-                    "Nem": r["hum_term"],
-                    "Çıktı Sınıfı": r["fan_term"],
-                    "μ(Sıcaklık)": round(r["temp_degree"], 4),
-                    "μ(Nem)": round(r["hum_degree"], 4),
-                    "Ateşlenme min(μT, μN)": round(r["firing_strength"], 4),
-                }
-                for r in res["rule_firings"]
-            ]
-        )
-        render_df(rules_df)
-    with rule_col2:
-        render_plotly(make_rule_bar_figure(res["rule_firings"]), key=f"rule_bar_{cfg.key}")
+        st.caption(f'Sabit eşik · {res["crisp_temp_label"]} hava, '
+                   f'{res["crisp_hum_label"].lower()} nem → {res["crisp_fan_label"]} '
+                   f'(%{res["crisp_speed"]:.0f})')
 
 
-def render_tab_dataset_comparison(cfg: ModeConfig, bundle: DatasetBundle) -> None:
-    """Sekme 2: UCI Veri Seti ve Sabit Eşik Karşılaştırması arayüzünü çizer."""
-    st.subheader("📊 UCI Occupancy Detection Veri Seti ve Geçiş Kararlılığı Analizi")
+def live(cfg):
+    presets(cfg)
+    left, right = st.columns([1.1, 1], gap="small")
+    with left:
+        t, h = controls(cfg)
+    res = evaluate_single(t, h, cfg.key)
+    with right:
+        result_panel(res)
+    heading("Üyelik fonksiyonları", "Dikey çizgiler seçilen değerleri ve ağırlık merkezini gösterir.")
+    for col, (kind, title) in zip(st.columns(3), [("temp", "Sıcaklık"), ("hum", "Bağıl nem"),
+                                                 ("fan", "Fan hızı")]):
+        with col:
+            membership(res, kind, title)
+    live_rules(res)
 
-    summary = summarize_dataset(bundle)
-    if bundle.is_fallback:
-        st.warning(
-            f"**Veri Kaynağı:** `{summary['source_name']}` — `data/` klasöründe UCI dosyası "
-            "bulunamadığı veya sentetik veri seçildiği için örnek seri kullanılıyor."
-        )
+
+# İkinci ekranda verileri ve karşılaştırmayı yalnızca gerektiğinde hesapla.
+@st.cache_data(show_spinner=False, max_entries=6)
+def local_data(path, mtime):
+    return load_dataset(path).df
+
+
+@st.cache_data(show_spinner=False, max_entries=3)
+def uploaded_data(content):
+    return load_dataset(content).df
+
+
+@st.cache_data(show_spinner=False, max_entries=8)
+def commands(temps, hums, mode):
+    fuzzy = evaluate_fuzzy_series(temps, hums, mode, chunk_size=256)
+    crisp = evaluate_crisp_series(temps, hums, mode)
+    return fuzzy, crisp
+
+
+def data_source(cfg):
+    files = {f.name: f for f in list_local_data_files()}
+    sample, upload = "Sentetik örnek", "Dosya yükle…"
+    source, window = st.columns([1, 1.45], vertical_alignment="bottom")
+    with source:
+        options = [*files, sample, upload]
+        old = st.session_state.get("data_source", options[0])
+        choice = st.selectbox("Veri kaynağı", options,
+                              index=options.index(old) if old in options else 0, key="file")
+        st.session_state.data_source = choice
+    with window:
+        ranges = ["Tüm kayıtlar", "İlk 1.201 kayıt", "Aralık seç"]
+        period = st.segmented_control("İncelenen aralık", ranges, default=ranges[0],
+                                      required=True, key="period", width="stretch")
+    try:
+        if choice == sample:
+            st.warning("Bu seçim 960 sentetik örnek içerir. Gerçek UCI sonuçları için bir veri dosyası seçin.")
+            df = generate_fallback_dataset(n_points=960, mode_key=cfg.key)
+        elif choice == upload:
+            selected = st.file_uploader("Temperature ve Humidity sütunlarını içeren CSV veya TXT dosyası",
+                                        type=["csv", "txt"], key="uploaded")
+            if selected is None:
+                st.info("Bir dosya seçin veya veri kaynağından yerel bir UCI dosyasına geçin.")
+                return None
+            df = uploaded_data(selected.getvalue())
+            st.caption("Okunabilir tarih yoksa kayıtlar birer dakika aralıkla örnek bir zaman eksenine yerleştirilir.")
+        else:
+            f = files[choice]
+            df = local_data(str(f), f.stat().st_mtime_ns)
+    except (OSError, ValueError, KeyError, TypeError, csv.Error) as exc:
+        st.error(f"Dosya okunamadı. Sıcaklık ve nem sütunlarını kontrol edin. {exc}")
+        return None
+    if df.empty or not np.isfinite(df[["Temperature", "Humidity"]].to_numpy(dtype=float)).all():
+        st.warning("Ölçümleri kontrol edin. Geçerli sayısal bir sıcaklık ve nem çifti gerekiyor.")
+        return None
+    last = len(df) - 1
+    start, end = 0, last
+    if period == ranges[1]:
+        end = min(1200, last)
+    elif period == ranges[2] and last > 0:
+        start, end = st.slider("Kayıt indeksi", 0, last, value=(0, last), step=1,
+                               key=f"window_{last}_{choice}")
+    return df, start, end
+
+
+def timeseries(df, fuzzy, fixed, cfg, sensors=False):
+    fig = make_subplots(specs=[[{"secondary_y": True}]]) if sensors else go.Figure()
+    if sensors:
+        for secondary, name, field, color, limits in [
+            (False, "Sıcaklık (°C)", "Temperature", ORANGE, cfg.crisp_temp_thresholds),
+            (True, "Bağıl nem (%)", "Humidity", COLORS[0], cfg.crisp_hum_thresholds),
+        ]:
+            fig.add_trace(go.Scatter(x=df.date, y=df[field], mode="markers" if len(df)==1 else "lines", name=name,
+                                     line=dict(width=2, color=color)), secondary_y=secondary)
+            fig.update_yaxes(title_text=name, secondary_y=secondary, showgrid=False)
+            for threshold in limits:
+                fig.add_hline(y=threshold, line_dash="dot", line_width=1, line_color=color,
+                              opacity=0.65, secondary_y=secondary)
     else:
-        st.success(
-            f"**Aktif Veri Kaynağı:** `{summary['source_name']}` "
-            f"(`{summary['row_count']:,}` temizlenmiş ölçüm kaydı)."
-        )
-
-    if cfg.key == "wide" and not bundle.is_fallback:
-        st.info(
-            "💡 **İpucu:** UCI ofis verisi dar bir sıcaklık (`~19–24.5 °C`) ve nem (`~%16–40`) "
-            "bandında değişir. Ofis içi hassas eşik geçişlerini incelemek için sol menüden "
-            "**Mod 2: UCI Ofis (18–26 °C, %15–45)** modunu da seçebilirsiniz."
-        )
-
-    c1, c2, c3, c4 = st.columns(4)
-    c1.metric("Toplam Kayıt", f"{summary['row_count']:,}")
-    c2.metric(
-        "Sıcaklık (Ort / Min–Maks)",
-        f"{summary['temp_mean']:.2f} °C",
-        f"{summary['temp_min']:.1f} – {summary['temp_max']:.1f} °C",
-        delta_color="off",
+        for name, values, color, shape in [("Sabit eşik", fixed, ORANGE, "hv"),
+                                            ("Bulanık", fuzzy, TEAL, "linear")]:
+            fig.add_trace(go.Scatter(x=df.date, y=values, mode="markers" if len(df)==1 else "lines",
+                                     name=name, line=dict(width=2.1, color=color, shape=shape),
+                                     hovertemplate="%{y:.2f}%<extra>" + name + "</extra>"))
+        fig.update_yaxes(title_text="Fan hızı (%)", range=[0, 102], gridcolor="#E4EBEF")
+    fig.update_layout(
+        height=240, margin=dict(l=12, r=15, t=9, b=9), hovermode="x unified",
+        legend=dict(orientation="h", y=1.02, yanchor="bottom", x=0),
+        xaxis=dict(showgrid=False, tickformat="%d.%m<br>%H.%M", hoverformat="%d.%m.%Y %H.%M.%S"),
     )
-    c3.metric(
-        "Bağıl Nem (Ort / Min–Maks)",
-        f"%{summary['hum_mean']:.2f}",
-        f"%{summary['hum_min']:.1f} – %{summary['hum_max']:.1f}",
-        delta_color="off",
-    )
-    occ_text = (
-        f"%{summary['occupancy_ratio']:.1f} Doluluk"
-        if summary["occupancy_ratio"] is not None
-        else "Doluluk Sütunu Yok"
-    )
-    c4.metric(
-        "Zaman Aralığı",
-        f"{pd.Timestamp(summary['start_date']).strftime('%Y-%m-%d')}",
-        occ_text,
-        delta_color="off",
-    )
+    plot(fig, "sensors" if sensors else "timeseries", "Ortam ölçümleri" if sensors else "Fan komutları")
 
-    df = bundle.df
-    n_rows = len(df)
-    default_end = min(n_rows - 1, 1200)
 
-    if n_rows > 2:
-        win_start, win_end = st.slider(
-            "🔎 İncelenecek Zaman Penceresi (Kayıt İndeksi Aralığı)",
-            min_value=0,
-            max_value=n_rows - 1,
-            value=(0, default_end),
-            step=1,
-        )
-        if win_end <= win_start:
-            win_end = min(win_start + 1, n_rows - 1)
+def analysis(cfg):
+    selection = data_source(cfg)
+    if selection is None:
+        return
+    df, start, end = selection
+    with st.spinner("Fan komutları hesaplanıyor…"):
+        speeds = commands(df.Temperature.to_numpy(dtype=float), df.Humidity.to_numpy(dtype=float), cfg.key)
+    sub = df.iloc[start:end+1]
+    fuzzy, fixed = (x[start:end+1] for x in speeds)
+    mf, mc = compute_stability_metrics(fuzzy), compute_stability_metrics(fixed)
+    times = sub.date.dt.strftime("%d.%m.%Y %H.%M")
+    with st.container(key="series"):
+        heading(f'{fmt(len(sub),0)} ölçüm, {fmt(len(sub)-1,0)} geçiş',
+                f'{times.iloc[0]} – {times.iloc[-1]}')
+        timeseries(sub, fuzzy, fixed, cfg)
+    with st.container(key="metrics"):
+        heading("Geçiş karşılaştırması", "En az 15 puanlık değişimler büyük sıçrama sayılır.")
+        metrics = [("large_jump_count", "Büyük sıçrama (adet)", 0),
+                   ("max_jump", "En büyük adım (puan)", 2),
+                   ("mean_step_change", "Ortalama mutlak adım (puan)", 4),
+                   ("total_variation", "Toplam değişim (puan)", 2)]
+        table(["Ölçüt", "Bulanık", "Sabit eşik", "Fark"], [
+            [label, fmt(mf[k], digits), fmt(mc[k], digits), fmt(mf[k] - mc[k], digits)]
+            for k, label, digits in metrics])
+    with st.expander("Sıcaklık, nem ve ölçüm tablosu"):
+        st.caption(f'Ortalama sıcaklık {fmt(sub.Temperature.mean())} °C · '
+                   f'Ortalama bağıl nem %{fmt(sub.Humidity.mean())} · Kayıt aralığı {start}–{end}')
+        timeseries(sub, fuzzy, fixed, cfg, sensors=True)
+        rows = sub.copy()
+        rows["Bulanık (%)"] = fuzzy
+        rows["Sabit eşik (%)"] = fixed
+        st.dataframe(rows, width="stretch", height=280)
+        st.download_button("Sonuçları CSV olarak indir",
+            rows.to_csv(index=False, float_format="%.6f").encode("utf-8-sig"),
+            file_name="fan-sonuclari.csv", mime="text/csv")
+    st.caption("Veri analizi kendi mod seçimini saklar. Ölçülen sıcaklık ve nemden iki ayrı fan komutu hesaplanır.")
+
+@st.cache_data(show_spinner=False, max_entries=8)
+def grid(mode, n):
+    return compute_control_surface(mode, n)
+
+
+def surface(cfg):
+    res, overlay = st.columns([1.2, 1], vertical_alignment="bottom")
+    with res:
+        n = st.segmented_control("Izgara çözünürlüğü", [35, 45, 55, 70], default=55,
+                                 format_func=lambda x: f"{x} × {x}", key="resolution",
+                                 width="stretch", required=True)
+    with overlay:
+        show_fixed = st.toggle("Sabit eşik yüzeyini de göster", key="overlay")
+    data = grid(cfg.key, n)
+    t, h = data["temp_axis"], data["hum_axis"]
+    args = dict(x=t, y=h, z=data["fuzzy_surface"], colorscale=SURFACE_COLORS,
+                colorbar=dict(title="Fan %", thickness=12, len=.85),
+                hovertemplate="%{x:.2f} °C · Nem %%{y:.1f}<br>Fan %%{z:.2f}<extra></extra>")
+    a, b = st.columns(2)
+    with a, st.container(key="surface"):
+        heading("3B kontrol yüzeyi", f"{fmt(n*n,0)} nokta")
+        fig = go.Figure(go.Surface(**args, cmin=0, cmax=100))
+        if show_fixed:
+            fig.add_trace(go.Surface(x=t, y=h, z=data["crisp_surface"], colorscale="Greys",
+                           opacity=.42, showscale=False,
+                           hovertemplate="Sabit eşik %%{z:.0f}<extra></extra>"))
+        fig.update_layout(height=370, margin=dict(l=0,r=4,t=0,b=0),
+                          scene=dict(xaxis=dict(title="Sıcaklık (°C)", nticks=5),
+                                     yaxis=dict(title="Nem (%)", nticks=5),
+                                     aspectmode="manual", aspectratio=dict(x=1.15, y=1.1, z=.85),
+                                     zaxis=dict(title="Fan hızı (%)", range=[0,100],
+                                                tickvals=[20, 40, 60, 80, 100]),
+                                     camera=dict(eye=dict(x=-1.57, y=-1.93, z=1.27))))
+        plot(fig, "3d", "Sıcaklık ve neme göre fan komutu")
+        st.caption("Yükseklik fan hızını gösterir. Yüzeyi döndürmek için sürükleyin.")
+    with b, st.container(key="heatmap"):
+        heading("Isı haritası")
+        fig = go.Figure(go.Heatmap(**args, zmin=0, zmax=100))
+        for threshold in cfg.crisp_temp_thresholds:
+            fig.add_vline(x=threshold, line_dash="dash", line_color="white", line_width=2)
+        for threshold in cfg.crisp_hum_thresholds:
+            fig.add_hline(y=threshold, line_dash="dash", line_color="white", line_width=2)
+        fig.update_layout(height=370, margin=dict(l=20,r=4,t=18,b=10),
+                          xaxis_title="Sıcaklık (°C)", yaxis_title="Bağıl nem (%)")
+        plot(fig, "plot_heatmap", "Fan komutları ve sabit eşik çizgileri")
+        st.caption("Renk fan hızını, kesikli beyaz çizgiler sabit eşikleri gösterir.")
+    with st.container(key="matrix"):
+        heading("Kural tabanı", "Satırlar sıcaklığı, sütunlar bağıl nemi gösterir.")
+        rules = {(t,h): f'<span class="rid">{key}</span>{out}' for key,t,h,out in RULES}
+        table(["Sıcaklık / Nem", *[h for h in HUM_TERMS]],
+              [[t, *(rules[t,h] for h in HUM_TERMS)] for t in TEMP_TERMS])
+    with st.expander("Üyelik üçgenleri ve sabit eşikler"):
+        for name, sets in [("Sıcaklık (°C)", cfg.temp_mfs), ("Nem (%)", cfg.hum_mfs), ("Fan (%)", FAN_MFS)]:
+            groups = ["**" + term + "** (" + " / ".join(fmt(v,1) for v in points) + ")" for term,points in sets.items()]
+            st.markdown(name + " &ensp; " + " · ".join(groups))
+        t1, t2 = cfg.crisp_temp_thresholds
+        h1, h2 = cfg.crisp_hum_thresholds
+        st.write(f'Sabit eşikler sıcaklıkta {fmt(t1,1)} ve {fmt(t2,1)} °C, nemde %{fmt(h1,1)} ve %{fmt(h2,1)}. '
+                 'Hız kademeleri %20, %50 ve %85.')
+
+def main():
+    st.set_page_config(page_title="Akıllı Fan", page_icon=":material/cyclone:", layout="wide",
+                       initial_sidebar_state="collapsed")
+    st.html(ROOT / "arayuz.css")
+    page, cfg = header()
+    if page == PAGES[0]:
+        live(cfg)
+    elif page == PAGES[1]:
+        analysis(cfg)
     else:
-        win_start, win_end = 0, max(0, n_rows - 1)
-
-    fuzzy_all, crisp_all = cached_evaluate_dataset(
-        df["Temperature"].to_numpy(dtype=float),
-        df["Humidity"].to_numpy(dtype=float),
-        cfg.key,
-    )
-
-    sub_df = df.iloc[win_start : win_end + 1].copy()
-    sub_fuzzy = fuzzy_all[win_start : win_end + 1]
-    sub_crisp = crisp_all[win_start : win_end + 1]
-    sub_df["Bulanık Fan Hızı (%)"] = np.round(sub_fuzzy, 3)
-    sub_df["Sabit Eşik Fan Hızı (%)"] = sub_crisp
-
-    # 1) Fan hızı karşılaştırma zaman serisi grafiği
-    fan_fig = go.Figure()
-    fan_fig.add_trace(
-        go.Scatter(
-            x=sub_df["date"],
-            y=sub_crisp,
-            mode="lines",
-            name="Sabit Eşikli Fan Hızı (%)",
-            line=dict(color="#ef4444", width=1.8, shape="hv"),
-            opacity=0.82,
-        )
-    )
-    fan_fig.add_trace(
-        go.Scatter(
-            x=sub_df["date"],
-            y=sub_fuzzy,
-            mode="lines",
-            name="Bulanık Mantık Fan Hızı (%)",
-            line=dict(color="#2563eb", width=2.4),
-        )
-    )
-    fan_fig.update_layout(
-        title=f"Bulanık Mantık vs. Sabit Eşik Fan Hızı Zaman Serisi (Kayıt {win_start} – {win_end})",
-        xaxis_title="Zaman",
-        yaxis=dict(title="Fan Hızı (%)", range=[0, 102]),
-        height=390,
-        margin=dict(l=20, r=20, t=48, b=20),
-        legend=dict(orientation="h", yanchor="bottom", y=1.01, xanchor="left", x=0),
-    )
-    render_plotly(fan_fig, key=f"ts_fan_{cfg.key}")
-
-    # 2) Çift eksenli Sıcaklık & Nem zaman serisi grafiği
-    env_fig = make_subplots(specs=[[{"secondary_y": True}]])
-    env_fig.add_trace(
-        go.Scatter(
-            x=sub_df["date"],
-            y=sub_df["Temperature"],
-            mode="lines",
-            name="Sıcaklık (°C)",
-            line=dict(color="#ea580c", width=2),
-        ),
-        secondary_y=False,
-    )
-    env_fig.add_trace(
-        go.Scatter(
-            x=sub_df["date"],
-            y=sub_df["Humidity"],
-            mode="lines",
-            name="Bağıl Nem (%)",
-            line=dict(color="#0891b2", width=2),
-        ),
-        secondary_y=True,
-    )
-    for t_thr in cfg.crisp_temp_thresholds:
-        env_fig.add_hline(
-            y=t_thr,
-            line_dash="dot",
-            line_color="rgba(234, 88, 12, 0.55)",
-            secondary_y=False,
-        )
-    for h_thr in cfg.crisp_hum_thresholds:
-        env_fig.add_hline(
-            y=h_thr,
-            line_dash="dash",
-            line_color="rgba(8, 145, 178, 0.45)",
-            secondary_y=True,
-        )
-
-    env_fig.update_layout(
-        title="Ortam Sıcaklığı ve Bağıl Nem Zaman Serisi (Sabit Eşik Çizgileriyle)",
-        xaxis_title="Zaman",
-        height=360,
-        margin=dict(l=20, r=20, t=48, b=20),
-        legend=dict(orientation="h", yanchor="bottom", y=1.01, xanchor="left", x=0),
-    )
-    env_fig.update_yaxes(title_text="Sıcaklık (°C)", secondary_y=False)
-    env_fig.update_yaxes(title_text="Bağıl Nem (%)", secondary_y=True)
-    render_plotly(env_fig, key=f"ts_env_{cfg.key}")
-
-    # 3) Geçiş kararlılığı karşılaştırma tablosu
-    st.markdown("##### 🛡️ Geçiş Kararlılığı Karşılaştırma Tablosu (Seçili Zaman Penceresi)")
-    stability_df = build_stability_comparison_df(sub_fuzzy, sub_crisp, jump_threshold=15.0)
-    render_df(stability_df)
-
-    with st.expander("📄 İşlenmiş Zaman Serisi Veri Önizlemesi (İlk 100 Satır)"):
-        render_df(sub_df.head(100))
-
-
-def render_tab_rules_and_surface(cfg: ModeConfig) -> None:
-    """Sekme 3: 3x3 Kural Tablosu, Sabit Eşik Açıklaması, 3B Yüzey ve 2B Isı Haritası."""
-    st.subheader(f"🧊 Kural Matrisi ve 3B Kontrol Yüzeyi — {cfg.short_title}")
-
-    info_col1, info_col2 = st.columns([1.05, 1.25])
-    with info_col1:
-        st.markdown("##### 📐 3×3 Mamdani Bulanık Kural Matrisi (`VE / min`)")
-        rule_matrix_df = build_rule_matrix_df()
-        render_df(rule_matrix_df, hide_index=False)
-
-    with info_col2:
-        st.markdown("##### 🪜 Sabit Eşikli (Crisp) Karşılaştırma Modeli Açıklaması")
-        t_low, t_high = cfg.crisp_temp_thresholds
-        h_low, h_high = cfg.crisp_hum_thresholds
-        st.markdown(
-            f"- **Sıcaklık Bölgeleri:** `< {t_low} °C` → **Soğuk** | "
-            f"`{t_low} – {t_high} °C` → **Normal** | `>= {t_high} °C` → **Sıcak**\n"
-            f"- **Nem Bölgeleri:** `< %{h_low}` → **Düşük** | "
-            f"`%{h_low} – %{h_high}` → **Orta** | `>= %{h_high}` → **Yüksek**\n"
-            f"- **Sabit Fan Hızı Kademeleri:** **Yavaş = `%{CRISP_FAN_LEVELS['Yavaş']:.0f}`**, "
-            f"**Orta = `%{CRISP_FAN_LEVELS['Orta']:.0f}`**, "
-            f"**Hızlı = `%{CRISP_FAN_LEVELS['Hızlı']:.0f}`** (3×3 kural tablosunun aynı mantıksal eşleşmesiyle)\n"
-            f"- **Çıktı Üyelik Fonksiyonları (`trimf`):** Yavaş `{list(FAN_MFS['Yavaş'])}`, "
-            f"Orta `{list(FAN_MFS['Orta'])}`, Hızlı `{list(FAN_MFS['Hızlı'])}` (`Centroid` durulaştırma)"
-        )
-        st.caption(
-            "Sabit eşikli model sınır çizgilerinde basamak şeklinde ani sıçramalar üretirken, "
-            "üçgen üyelik fonksiyonlarının örtüşmesi sayesinde Mamdani bulanık kontrol yüzeyi "
-            "tüm tanım kümesinde sürekli ve türevlenebilir geçiş sağlar."
-        )
-
-    ctrl_col1, ctrl_col2 = st.columns([1, 1])
-    with ctrl_col1:
-        resolution = st.select_slider(
-            "Yüzey Çözünürlüğü (Izgara Boyutu)",
-            options=[35, 45, 55, 70],
-            value=55,
-        )
-    with ctrl_col2:
-        show_crisp_wire = st.checkbox(
-            "3B grafikte Sabit Eşik basamak yüzeyini yarı saydam göster",
-            value=False,
-        )
-
-    surf = cached_surface(cfg.key, resolution)
-
-    surf_col, heat_col = st.columns(2)
-    with surf_col:
-        fig_3d = go.Figure()
-        fig_3d.add_trace(
-            go.Surface(
-                x=surf["temp_axis"],
-                y=surf["hum_axis"],
-                z=surf["fuzzy_surface"],
-                colorscale="Turbo",
-                cmin=0,
-                cmax=100,
-                colorbar=dict(title="Fan %", len=0.75),
-                name="Bulanık Yüzey",
-                hovertemplate=(
-                    "Sıcaklık: %{x:.2f} °C<br>"
-                    "Nem: %%{y:.2f}<br>"
-                    "Bulanık Fan Hızı: %%{z:.2f}<extra></extra>"
-                ),
-            )
-        )
-        if show_crisp_wire:
-            fig_3d.add_trace(
-                go.Surface(
-                    x=surf["temp_axis"],
-                    y=surf["hum_axis"],
-                    z=surf["crisp_surface"],
-                    opacity=0.38,
-                    showscale=False,
-                    colorscale="Greys",
-                    name="Sabit Eşik Yüzeyi",
-                )
-            )
-
-        fig_3d.update_layout(
-            title="Etkileşimli 3B Bulanık Kontrol Yüzeyi",
-            scene=dict(
-                xaxis_title="Sıcaklık (°C)",
-                yaxis_title="Bağıl Nem (%)",
-                zaxis=dict(title="Fan Hızı (%)", range=[0, 100]),
-                camera=dict(eye=dict(x=-1.55, y=-1.55, z=1.15)),
-            ),
-            height=500,
-            margin=dict(l=10, r=10, t=48, b=15),
-        )
-        render_plotly(fig_3d, key=f"surf3d_{cfg.key}")
-
-    with heat_col:
-        fig_hm = go.Figure(
-            go.Heatmap(
-                x=surf["temp_axis"],
-                y=surf["hum_axis"],
-                z=surf["fuzzy_surface"],
-                colorscale="Turbo",
-                zmin=0,
-                zmax=100,
-                colorbar=dict(title="Fan %"),
-                hovertemplate=(
-                    "Sıcaklık: %{x:.2f} °C<br>"
-                    "Nem: %%{y:.2f}<br>"
-                    "Bulanık Fan Hızı: %%{z:.2f}<extra></extra>"
-                ),
-            )
-        )
-        for t_thr in cfg.crisp_temp_thresholds:
-            fig_hm.add_vline(x=t_thr, line_dash="dash", line_color="white", line_width=1.8)
-        for h_thr in cfg.crisp_hum_thresholds:
-            fig_hm.add_hline(y=h_thr, line_dash="dash", line_color="white", line_width=1.8)
-
-        fig_hm.update_layout(
-            title="2B Bulanık Fan Hızı Isı Haritası (Beyaz Çizgiler: Sabit Eşikler)",
-            xaxis_title="Sıcaklık (°C)",
-            yaxis_title="Bağıl Nem (%)",
-            height=500,
-            margin=dict(l=20, r=20, t=48, b=20),
-        )
-        render_plotly(fig_hm, key=f"heatmap_{cfg.key}")
-
-
-def main() -> None:
-    st.set_page_config(
-        page_title="Bulanık Mantık ile Akıllı Fan Hızı Kontrolü",
-        page_icon="🌀",
-        layout="wide",
-    )
-    st.title("🌀 Bulanık Mantık ile Sıcaklık ve Neme Dayalı Akıllı Fan Hızı Kontrolü")
-    st.caption(
-        "Mamdani Bulanık Çıkarım Sistemi (`scikit-fuzzy`) • "
-        "Hüseyin Fidan (22118080002) & Alper Berke Özcan (22118080031)"
-    )
-
-    cfg, bundle = render_sidebar()
-
-    tab1, tab2, tab3 = st.tabs(
-        [
-            "🎛️ 1. Canlı Simülasyon",
-            "📊 2. Veri Seti ve Sabit Eşik Karşılaştırması",
-            "🧊 3. Kural Tablosu ve 3B Kontrol Yüzeyi",
-        ]
-    )
-
-    with tab1:
-        render_tab_live_simulation(cfg)
-    with tab2:
-        render_tab_dataset_comparison(cfg, bundle)
-    with tab3:
-        render_tab_rules_and_surface(cfg)
+        surface(cfg)
+    st.html('<footer class="team">Mamdani bulanık kontrolü <span>Hüseyin Fidan · Alper Berke Özcan</span></footer>')
 
 
 if __name__ == "__main__":
